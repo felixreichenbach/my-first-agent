@@ -9,6 +9,7 @@ import anthropic
 
 from loop import AgentError, run_agent
 from observability import setup_observability
+from skills import with_skills
 from tools import build_registry
 
 SYSTEM_PROMPT = (
@@ -53,13 +54,14 @@ def main() -> int:
         return 1
 
     obs = setup_observability("cli")
+    registry, system = with_skills(build_registry(os.getenv("TOOLS_URL", "http://tools:8000")), SYSTEM_PROMPT)
     try:
         result = run_agent(
             anthropic.Anthropic(max_retries=3),  # bounded retries with backoff
             task,
-            build_registry(os.getenv("TOOLS_URL", "http://tools:8000")),
+            registry,
             model=os.getenv("MODEL", "claude-haiku-4-5-20251001"),
-            system=SYSTEM_PROMPT,
+            system=system,
             max_iterations=max_iterations,
             on_event=print_event,
             obs=obs,

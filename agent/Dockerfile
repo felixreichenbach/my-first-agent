@@ -15,5 +15,6 @@ ENTRYPOINT ["python", "-m", "pytest"]
 FROM base AS runtime
 RUN pip install --no-cache-dir -r requirements.txt
 COPY *.py ./
+COPY skills ./skills
 USER agent
 ENTRYPOINT ["python", "main.py"]

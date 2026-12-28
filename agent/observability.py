@@ -47,7 +47,7 @@ class Run:
         return client.messages.create(**request)
 
     @contextlib.contextmanager
-    def tool_execution(self, name: str, call_id: str) -> Iterator[_NoopToolRecorder]:
+    def tool_execution(self, name: str, call_id: str, skill_name: str = "") -> Iterator[_NoopToolRecorder]:
         yield _NoopToolRecorder()
 
 
@@ -168,15 +168,19 @@ class ActiveRun(Run):
         self._tool_step_ids = []
 
     @contextlib.contextmanager
-    def tool_execution(self, name: str, call_id: str) -> Iterator[Any]:
-        from agento11y import ToolExecutionEnd, ToolExecutionStart
+    def tool_execution(self, name: str, call_id: str, skill_name: str = "") -> Iterator[Any]:
+        from agento11y import ToolExecutionEnd, ToolExecutionKind, ToolExecutionStart
+
+        # A skill load is reported as such so Grafana's Skills page can count it. The SDK never
+        # infers the kind from the tool name, so we say it explicitly.
+        skill = {"execution_kind": ToolExecutionKind.LOAD_SKILL, "skill_name": skill_name} if skill_name else {}
 
         started = _now()
         try:
             recorder = self._obs.client.start_tool_execution(ToolExecutionStart(
                 tool_name=name, tool_call_id=call_id, conversation_id=self._conversation_id,
                 agent_name=AGENT_NAME, agent_version=self._obs.version,
-                request_model=self._model, request_provider="anthropic",
+                request_model=self._model, request_provider="anthropic", **skill,
             ))
         except Exception as exc:
             log.warning("observability: starting tool execution failed: %s", exc)

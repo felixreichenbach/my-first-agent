@@ -100,7 +100,8 @@ def _run_tool(call: Any, registry: dict[str, Tool], on_event: Callable[[dict[str
 
     is_error = False
     tool = registry.get(call.name)
-    with run.tool_execution(call.name, call.id) as rec:
+    skill_name = call.input.get("name", "") if call.name == "load_skill" and isinstance(call.input, dict) else ""
+    with run.tool_execution(call.name, call.id, skill_name=skill_name if isinstance(skill_name, str) else "") as rec:
         try:
             if tool is None:
                 raise ToolError(f"unknown tool {call.name!r}; available: {', '.join(registry)}")

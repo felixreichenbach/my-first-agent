@@ -169,3 +169,51 @@ def test_normalized_header_is_accepted_by_the_otel_sdk():
     from opentelemetry.util.re import parse_env_headers
     headers = parse_env_headers(observability.normalize_otlp_headers("Authorization=Basic MTIzNDo0NTY="))
     assert headers == {"authorization": "Basic MTIzNDo0NTY="}
+
+
+def _capture_tool_starts(client, monkeypatch):
+    """Record every ToolExecutionStart, still passing it to the real SDK so it validates it."""
+    starts, real = [], client.start_tool_execution
+
+    def spy(start):
+        starts.append(start)
+        return real(start)
+
+    monkeypatch.setattr(client, "start_tool_execution", spy)
+    return starts
+
+
+def test_load_skill_is_reported_as_a_skill_execution(active, monkeypatch):
+    from agento11y import ToolExecutionKind
+    from skills import Skill, skill_tool
+
+    obs, client, exporter = active
+    starts = _capture_tool_starts(client, monkeypatch)
+    registry = {"load_skill": skill_tool({"alpha": Skill("alpha", "Use for alpha.", "Do A.")})}
+    result = run_agent(FakeClient([tool_use("load_skill", {"name": "alpha"}), text("done")]), "task", registry,
+                       model="m", system="s", obs=obs, conversation_id="conv-3")
+    client.flush()
+    assert result.finished
+    (start,) = starts
+    assert start.tool_name == "load_skill"
+    assert start.execution_kind == ToolExecutionKind.LOAD_SKILL and start.skill_name == "alpha"
+
+
+def test_ordinary_tools_are_not_reported_as_skills(active, monkeypatch):
+    obs, client, _ = active
+    starts = _capture_tool_starts(client, monkeypatch)
+    run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("done")]), "task", echo_registry(),
+              model="m", system="s", obs=obs)
+    (start,) = starts
+    assert start.execution_kind is None and start.skill_name == ""
+
+
+def test_unknown_skill_name_still_reports_and_does_not_break_the_run(active, monkeypatch):
+    from skills import Skill, skill_tool
+
+    obs, client, _ = active
+    starts = _capture_tool_starts(client, monkeypatch)
+    registry = {"load_skill": skill_tool({"alpha": Skill("alpha", "d", "b")})}
+    result = run_agent(FakeClient([tool_use("load_skill", {"name": "nope"}), text("ok")]), "task", registry,
+                       model="m", system="s", obs=obs)
+    assert result.finished and starts[0].skill_name == "nope"

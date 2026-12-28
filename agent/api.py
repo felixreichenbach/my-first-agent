@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from loop import AgentError, run_agent
 from main import SYSTEM_PROMPT
+from skills import with_skills
 from tools import build_registry
 
 
@@ -61,10 +62,12 @@ def chat(req: ChatRequest):
     def work() -> None:
         # The loop is synchronous, so it runs in a thread and pushes events to the queue.
         try:
+            registry, system = with_skills(build_registry(os.getenv("TOOLS_URL", "http://tools:8000")),
+                                           SYSTEM_PROMPT)
             result = run_agent(
-                get_client(), last["content"], build_registry(os.getenv("TOOLS_URL", "http://tools:8000")),
+                get_client(), last["content"], registry,
                 model=os.getenv("MODEL", "claude-haiku-4-5-20251001"),
-                system=SYSTEM_PROMPT,
+                system=system,
                 max_iterations=int(os.getenv("MAX_ITERATIONS", "10")),
                 history=history, on_event=events.put,
             )

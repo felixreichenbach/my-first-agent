@@ -138,6 +138,26 @@ class ActiveRun(Run):
             log.warning("observability: recording workflow step failed: %s", exc)
         return step_id
 
+    def _record_guard_step(self, started: datetime, outcome: str, rules: list[str], *,
+                           fail_open: bool | None = None) -> None:
+        """A `guard` step ahead of the first `decide`, so the graph shows where the check sat.
+
+        Only metadata (outcome, rule ids, timing): never the text that was checked or rewritten.
+        Server-side denials are not recorded here; Agent Observability writes its own
+        "Guard: <rule>" step for those.
+        """
+        completed = _now()
+        output: dict[str, Any] = {"outcome": outcome, "rules": rules,
+                                  "latency_ms": int((completed - started).total_seconds() * 1000)}
+        if fail_open is not None:
+            output["fail_open"] = fail_open
+        step_id = self._enqueue_step(
+            step_name="guard", started_at=started, completed_at=completed,
+            error="guard check failed" if outcome == "error" else "",
+            input_state={"phase": "preflight"}, output_state=output,
+        )
+        self._tool_step_ids = [step_id]  # parent of the first decide step
+
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
         """One parent span around the whole run.
@@ -171,6 +191,7 @@ class ActiveRun(Run):
                                Message, MessageRole, hook_denied_from_response, text_part)
 
         client = self._obs.client
+        started = _now()
         try:
             if not client.hooks_config.enabled:
                 return Verdict()
@@ -188,7 +209,9 @@ class ActiveRun(Run):
                 input=HookInput(messages=sdk_messages, system_prompt=system, conversation_preview=last[:200]),
             ))
         except Exception as exc:  # the evaluator being down follows the fail_open setting
-            if client.hooks_config.fail_open:
+            fail_open = client.hooks_config.fail_open
+            self._record_guard_step(started, "error", [], fail_open=fail_open)
+            if fail_open:
                 log.warning("observability: guard check failed, allowing: %s", exc)
                 return Verdict()
             log.warning("observability: guard check failed, blocking: %s", exc)
@@ -197,11 +220,17 @@ class ActiveRun(Run):
         denied = hook_denied_from_response(response)
         if denied is not None:
             return Verdict(denied=True, reason=response.reason, rule_id=response.rule_id)
+        rules = sorted({e.rule_id for e in response.evaluations if e.rule_id})
         changed = response.transformed_input
         if changed is None:
+            self._record_guard_step(started, "allow", rules)
             return Verdict()
         rewritten = [{"role": m.role.value, "content": "".join(p.text for p in m.parts if p.text)}
                      for m in changed.messages if m.role in (MessageRole.USER, MessageRole.ASSISTANT)]
+        sent = [{"role": m["role"], "content": m["content"]} for m in messages
+                if m["role"] in roles and isinstance(m["content"], str)]
+        # A guard may hand back the input unchanged; only a real difference counts as a redaction.
+        self._record_guard_step(started, "redacted" if rewritten and rewritten != sent else "allow", rules)
         return Verdict(messages=rewritten or None, system=changed.system_prompt or None)
 
     def create_message(self, client: Any, request: dict[str, Any], iteration: int) -> Any:

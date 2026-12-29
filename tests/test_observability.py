@@ -237,7 +237,9 @@ def _guarded(monkeypatch, response=None, error=None, fail_open=True):
         return response
 
     monkeypatch.setattr(client, "evaluate_hook", fake_evaluate)
-    return ActiveObservability(client, "test", "9.9.9"), calls
+    obs = ActiveObservability(client, "test", "9.9.9")
+    obs.exporter = exporter  # so tests can read back the recorded workflow steps
+    return obs, calls
 
 
 def _allow():
@@ -423,3 +425,78 @@ def test_a_broken_tracer_does_not_break_the_run(active):
 
     obs.tracer = Broken()
     assert run_agent(FakeClient([text("fine")]), "task", echo_registry(), model="m", system="s", obs=obs).answer == "fine"
+
+
+# --- the `guard` workflow step ---------------------------------------------------------------
+
+def _steps(obs):
+    obs.client.flush()
+    return list(obs.exporter.steps)
+
+
+def _rewrite(text_):
+    from agento11y import HookInput, Message, MessageRole, text_part
+    from agento11y.hooks import HookEvaluateResponse, HookEvaluation
+
+    changed = HookInput(messages=[Message(role=MessageRole.USER, parts=[text_part(text_)])])
+    return HookEvaluateResponse(action="allow", transformed_input=changed, evaluations=[
+        HookEvaluation(rule_id="redact_pii", evaluator_id="redact", evaluator_kind="redact", passed=True)])
+
+
+def test_allowed_run_has_a_guard_step_that_is_the_parent_of_the_first_decide(monkeypatch):
+    obs, _ = _guarded(monkeypatch, _allow())
+    run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("done")]), "task", echo_registry(),
+              model="m", system="s", obs=obs)
+    guard, decide1, tool, decide2 = _steps(obs)
+    assert [s.step_name for s in (guard, decide1, tool, decide2)] == ["guard", "decide", "tool:echo", "decide"]
+    assert guard.parent_step_ids == [] and decide1.parent_step_ids == [guard.id]
+    assert guard.input_state == {"phase": "preflight"}
+    assert guard.output_state["outcome"] == "allow" and guard.error == ""
+
+
+def test_a_rewritten_input_is_reported_as_redacted_without_the_text(monkeypatch):
+    obs, _ = _guarded(monkeypatch, _rewrite("my email is [REDACTED]"))
+    fake = FakeClient([text("ok")])
+    run_agent(fake, "my email is jane@example.ch", echo_registry(), model="m", system="s", obs=obs)
+    guard = _steps(obs)[0]
+    assert guard.output_state["outcome"] == "redacted" and guard.output_state["rules"] == ["redact_pii"]
+    assert "jane" not in str(guard.output_state) + str(guard.input_state) + guard.error   # metadata only
+    assert fake.requests[0][0]["content"] == "my email is [REDACTED]"                    # and the model got the redacted text
+
+
+def test_an_unchanged_rewrite_counts_as_allow(monkeypatch):
+    obs, _ = _guarded(monkeypatch, _rewrite("hello"))
+    run_agent(FakeClient([text("ok")]), "hello", echo_registry(), model="m", system="s", obs=obs)
+    assert _steps(obs)[0].output_state["outcome"] == "allow"
+
+
+def test_unreachable_guard_is_visible_when_it_fails_open(monkeypatch):
+    obs, _ = _guarded(monkeypatch, error=RuntimeError("secret-host.internal refused"))
+    result = run_agent(FakeClient([text("fine")]), "task", echo_registry(), model="m", system="s", obs=obs)
+    guard = _steps(obs)[0]
+    assert result.answer == "fine"                                   # the run went ahead, unguarded...
+    assert guard.output_state["outcome"] == "error" and guard.output_state["fail_open"] is True
+    assert guard.error == "guard check failed" and "secret-host" not in str(guard.output_state) + guard.error
+
+
+def test_unreachable_guard_is_visible_when_it_fails_closed(monkeypatch):
+    obs, _ = _guarded(monkeypatch, error=RuntimeError("down"), fail_open=False)
+    result = run_agent(FakeClient([text("never")]), "task", echo_registry(), model="m", system="s", obs=obs)
+    (guard,) = _steps(obs)
+    assert "blocked by a guard rule" in result.answer
+    assert guard.output_state["outcome"] == "error" and guard.output_state["fail_open"] is False
+
+
+def test_a_server_denial_adds_no_guard_step_of_ours(monkeypatch):
+    from agento11y.hooks import HookEvaluateResponse
+
+    obs, _ = _guarded(monkeypatch, HookEvaluateResponse(action="deny", rule_id="r", reason="no"))
+    run_agent(FakeClient([text("never")]), "task", echo_registry(), model="m", system="s", obs=obs)
+    assert _steps(obs) == []        # Agent Observability records its own "Guard: <rule>" step for denials
+
+
+def test_no_guard_step_when_guards_are_off(active):
+    obs, client, exporter = active
+    run_agent(FakeClient([text("ok")]), "task", echo_registry(), model="m", system="s", obs=obs)
+    client.flush()
+    assert [s.step_name for s in exporter.steps] == ["decide"]

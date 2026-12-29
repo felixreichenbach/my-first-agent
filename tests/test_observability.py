@@ -217,3 +217,119 @@ def test_unknown_skill_name_still_reports_and_does_not_break_the_run(active, mon
     result = run_agent(FakeClient([tool_use("load_skill", {"name": "nope"}), text("ok")]), "task", registry,
                        model="m", system="s", obs=obs)
     assert result.finished and starts[0].skill_name == "nope"
+
+
+# --- guards (Agent Observability hooks) --------------------------------------------------------
+
+def _guarded(monkeypatch, response=None, error=None, fail_open=True):
+    """An active run whose guard service is faked: returns `response`, or raises `error`."""
+    from agento11y import HooksConfig
+
+    exporter = CapturingExporter()
+    client = Client(ClientConfig(generation_exporter=exporter, agent_name="my-first-agent", agent_version="9.9.9",
+                                 hooks=HooksConfig(enabled=True, fail_open=fail_open)))
+    calls = []
+
+    def fake_evaluate(request, **kw):
+        calls.append(request)
+        if error is not None:
+            raise error
+        return response
+
+    monkeypatch.setattr(client, "evaluate_hook", fake_evaluate)
+    return ActiveObservability(client, "test", "9.9.9"), calls
+
+
+def _allow():
+    from agento11y.hooks import HookEvaluateResponse
+    return HookEvaluateResponse(action="allow")
+
+
+def test_denied_request_never_reaches_the_model(monkeypatch):
+    from agento11y.hooks import HookEvaluateResponse
+
+    obs, calls = _guarded(monkeypatch, HookEvaluateResponse(action="deny", rule_id="email_input_block",
+                                                            reason="email address in input"))
+    fake = FakeClient([text("should never be used")])
+    result = run_agent(fake, "I am Jane, jane@example.ch", echo_registry(), model="m", system="s",
+                       obs=obs, conversation_id="conv-g")
+    assert fake.requests == []                       # the model was not called
+    assert result.finished and result.iterations == 0
+    assert "blocked by a guard rule" in result.answer and "email address in input" in result.answer
+
+    (request,) = calls                               # and the guard saw the right thing
+    assert request.phase == "preflight"
+    assert request.context.agent_name == "my-first-agent" and request.context.conversation_id == "conv-g"
+    assert request.context.model.name == "m" and request.context.tags == {"entrypoint": "test"}
+    assert request.input.system_prompt == "s"
+    assert request.input.messages[-1].parts[0].text == "I am Jane, jane@example.ch"
+    assert request.input.conversation_preview == "I am Jane, jane@example.ch"
+
+
+def test_allowed_request_runs_normally_and_guard_is_called_once(monkeypatch):
+    obs, calls = _guarded(monkeypatch, _allow())
+    fake = FakeClient([tool_use("echo", {"text": "hi"}), text("done")])
+    result = run_agent(fake, "task", echo_registry(), model="m", system="s", obs=obs)
+    assert result.answer == "done" and result.iterations == 2
+    assert len(calls) == 1                           # once per run, not once per model call
+
+
+def test_history_is_sent_to_the_guard(monkeypatch):
+    obs, calls = _guarded(monkeypatch, _allow())
+    history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
+    run_agent(FakeClient([text("ok")]), "now", echo_registry(), model="m", system="s", obs=obs, history=history)
+    assert [m.parts[0].text for m in calls[0].input.messages] == ["earlier", "reply", "now"]
+    assert [m.role.value for m in calls[0].input.messages] == ["user", "assistant", "user"]
+
+
+def test_guard_can_rewrite_the_input(monkeypatch):
+    from agento11y import HookInput, Message, MessageRole, text_part
+    from agento11y.hooks import HookEvaluateResponse
+
+    redacted = HookInput(messages=[Message(role=MessageRole.USER, parts=[text_part("I am [REDACTED]")])])
+    obs, _ = _guarded(monkeypatch, HookEvaluateResponse(action="allow", transformed_input=redacted))
+    fake = FakeClient([text("ok")])
+    run_agent(fake, "I am Jane, jane@example.ch", echo_registry(), model="m", system="s", obs=obs)
+    assert fake.requests[0] == [{"role": "user", "content": "I am [REDACTED]"}]   # the model never sees the original
+
+
+def test_unreachable_guard_fails_open_by_default(monkeypatch):
+    obs, _ = _guarded(monkeypatch, error=RuntimeError("guard down"))
+    fake = FakeClient([text("fine")])
+    assert run_agent(fake, "task", echo_registry(), model="m", system="s", obs=obs).answer == "fine"
+
+
+def test_unreachable_guard_blocks_when_fail_closed(monkeypatch):
+    obs, _ = _guarded(monkeypatch, error=RuntimeError("guard down"), fail_open=False)
+    fake = FakeClient([text("must not run")])
+    result = run_agent(fake, "task", echo_registry(), model="m", system="s", obs=obs)
+    assert fake.requests == [] and "blocked by a guard rule" in result.answer
+
+
+def test_guards_off_means_the_guard_is_not_called(active, monkeypatch):
+    obs, client, _ = active                          # the default test client has hooks disabled
+    monkeypatch.setattr(client, "evaluate_hook", lambda *a, **k: (_ for _ in ()).throw(AssertionError("called")))
+    assert run_agent(FakeClient([text("ok")]), "task", echo_registry(), model="m", system="s", obs=obs).answer == "ok"
+
+
+def test_disabled_observability_never_blocks():
+    fake = FakeClient([text("ok")])
+    assert run_agent(fake, "task", echo_registry(), model="m", system="s").answer == "ok"
+
+
+@pytest.mark.parametrize("env,enabled,fail_open", [
+    ({}, True, True),                                              # on by default with observability
+    ({"AGENTO11Y_GUARDS_ENABLED": "false"}, False, True),
+    ({"AGENTO11Y_GUARDS_FAIL_OPEN": "0"}, True, False),
+])
+def test_guard_settings_come_from_the_environment(monkeypatch, env, enabled, fail_open):
+    monkeypatch.setenv("AGENTO11Y_ENDPOINT", "https://example.invalid")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    obs = setup_observability("test")
+    try:
+        assert obs.enabled
+        assert (obs.client.hooks_config.enabled, obs.client.hooks_config.fail_open) == (enabled, fail_open)
+    finally:
+        obs.shutdown()

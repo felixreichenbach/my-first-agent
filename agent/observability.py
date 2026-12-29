@@ -22,6 +22,7 @@ import logging
 import os
 import sys
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
@@ -40,8 +41,22 @@ class _NoopToolRecorder:
         pass
 
 
+@dataclass
+class Verdict:
+    """What a guard decided about a request. The default is "allow, unchanged"."""
+
+    denied: bool = False
+    reason: str = ""
+    rule_id: str = ""
+    messages: list[dict[str, Any]] | None = None  # set when a guard rewrote the input
+    system: str | None = None
+
+
 class Run:
     """Disabled implementation: calls straight through, records nothing."""
+
+    def preflight(self, system: str, messages: list[dict[str, Any]]) -> Verdict:
+        return Verdict()
 
     def create_message(self, client: Any, request: dict[str, Any], iteration: int) -> Any:
         return client.messages.create(**request)
@@ -118,6 +133,50 @@ class ActiveRun(Run):
         except Exception as exc:
             log.warning("observability: recording workflow step failed: %s", exc)
         return step_id
+
+    def preflight(self, system: str, messages: list[dict[str, Any]]) -> Verdict:
+        """Ask Agent Observability's guard rules whether this input may go to the model.
+
+        Recording a generation does not run a guard: the SDK only evaluates rules when we call
+        evaluate_hook before the model call. Only plain-text turns are sent (that is all a user
+        types); a guard that rewrites the input comes back as `Verdict.messages`.
+        """
+        from agento11y import (HookContext, HookEvaluateRequest, HookInput, HookModel, HookPhase,
+                               Message, MessageRole, hook_denied_from_response, text_part)
+
+        client = self._obs.client
+        try:
+            if not client.hooks_config.enabled:
+                return Verdict()
+            roles = {"user": MessageRole.USER, "assistant": MessageRole.ASSISTANT}
+            sdk_messages = [Message(role=roles[m["role"]], parts=[text_part(str(m["content"]))])
+                            for m in messages if m["role"] in roles and isinstance(m["content"], str)]
+            last = messages[-1]["content"] if messages and isinstance(messages[-1]["content"], str) else ""
+            response = client.evaluate_hook(HookEvaluateRequest(
+                phase=HookPhase.PREFLIGHT.value,
+                context=HookContext(
+                    agent_name=AGENT_NAME, agent_version=self._obs.version,
+                    model=HookModel(provider="anthropic", name=self._model),
+                    conversation_id=self._conversation_id, tags={"entrypoint": self._obs.entrypoint},
+                ),
+                input=HookInput(messages=sdk_messages, system_prompt=system, conversation_preview=last[:200]),
+            ))
+        except Exception as exc:  # the evaluator being down follows the fail_open setting
+            if client.hooks_config.fail_open:
+                log.warning("observability: guard check failed, allowing: %s", exc)
+                return Verdict()
+            log.warning("observability: guard check failed, blocking: %s", exc)
+            return Verdict(denied=True, reason="the guard service could not be reached")
+
+        denied = hook_denied_from_response(response)
+        if denied is not None:
+            return Verdict(denied=True, reason=response.reason, rule_id=response.rule_id)
+        changed = response.transformed_input
+        if changed is None:
+            return Verdict()
+        rewritten = [{"role": m.role.value, "content": "".join(p.text for p in m.parts if p.text)}
+                     for m in changed.messages if m.role in (MessageRole.USER, MessageRole.ASSISTANT)]
+        return Verdict(messages=rewritten or None, system=changed.system_prompt or None)
 
     def create_message(self, client: Any, request: dict[str, Any], iteration: int) -> Any:
         from agento11y_anthropic import AnthropicOptions
@@ -228,6 +287,13 @@ class ActiveObservability(Observability):
                 log.warning("observability: provider shutdown failed: %s", exc)
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return default
+    return value not in ("0", "false", "no", "off")
+
+
 def normalize_otlp_headers(value: str) -> str:
     """Accept OTEL_EXPORTER_OTLP_HEADERS as Grafana's UI prints it.
 
@@ -252,7 +318,7 @@ def setup_observability(entrypoint: str) -> Observability:
         os.environ["OTEL_EXPORTER_OTLP_HEADERS"] = normalize_otlp_headers(os.environ["OTEL_EXPORTER_OTLP_HEADERS"])
 
     try:
-        from agento11y import Client, ClientConfig
+        from agento11y import Client, ClientConfig, HooksConfig
         from opentelemetry import metrics, trace
         from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -273,7 +339,12 @@ def setup_observability(entrypoint: str) -> Observability:
         metrics.set_meter_provider(meter_provider)
 
         version = os.getenv("AGENT_VERSION", "0.1.0")
-        client = Client(ClientConfig(agent_name=AGENT_NAME, agent_version=version,
+        # Guards are on by default when observability is: the SDK ships with them off, which is why a
+        # configured guard rule never fired. Fail-open (default) lets a request through if the guard
+        # service is unreachable; set AGENTO11Y_GUARDS_FAIL_OPEN=false to block instead.
+        hooks = HooksConfig(enabled=_env_flag("AGENTO11Y_GUARDS_ENABLED", True),
+                            fail_open=_env_flag("AGENTO11Y_GUARDS_FAIL_OPEN", True))
+        client = Client(ClientConfig(agent_name=AGENT_NAME, agent_version=version, hooks=hooks,
                                      tags={"entrypoint": entrypoint}))
     except Exception as exc:  # a misconfiguration must not stop the agent from running
         print(f"observability: disabled, setup failed: {exc}", file=sys.stderr)

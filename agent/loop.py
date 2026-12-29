@@ -29,6 +29,11 @@ class RunResult:
     output_tokens: int
 
 
+def blocked_message(verdict: Any) -> str:
+    detail = f" ({verdict.reason})" if verdict.reason else ""
+    return f"I can't help with that request: it was blocked by a guard rule{detail}."
+
+
 def run_agent(
     client: anthropic.Anthropic,
     task: str,
@@ -52,6 +57,15 @@ def run_agent(
     messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
     tool_defs = [t.definition() for t in registry.values()]
     in_tok = out_tok = 0
+
+    # Guards run once, on what the user sent, before any model call. A deny never reaches the model.
+    verdict = run.preflight(system, messages)
+    if verdict.denied:
+        return RunResult(blocked_message(verdict), True, 0, 0, 0)
+    if verdict.messages is not None:
+        messages = verdict.messages  # a guard rewrote the input (e.g. redacted it): use that, not the original
+    if verdict.system is not None:
+        system = verdict.system
 
     for iteration in range(1, max_iterations + 1):
         on_event({"type": "iteration", "n": iteration})

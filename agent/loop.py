@@ -54,6 +54,24 @@ def run_agent(
     calls for Grafana Agent Observability; it is a pass-through when not configured.
     """
     run = (obs or Observability()).start_run(conversation_id=conversation_id, model=model)
+    # One parent span per run, so the guard check, model calls and tools share a trace.
+    with run.scope():
+        return _run_loop(client, run, task, registry, model=model, system=system,
+                         max_iterations=max_iterations, history=history, on_event=on_event)
+
+
+def _run_loop(
+    client: anthropic.Anthropic,
+    run: Run,
+    task: str,
+    registry: dict[str, Tool],
+    *,
+    model: str,
+    system: str,
+    max_iterations: int,
+    history: list[dict[str, Any]] | None,
+    on_event: Callable[[dict[str, Any]], None],
+) -> RunResult:
     messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": task}]
     tool_defs = [t.definition() for t in registry.values()]
     in_tok = out_tok = 0

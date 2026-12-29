@@ -333,3 +333,93 @@ def test_guard_settings_come_from_the_environment(monkeypatch, env, enabled, fai
         assert (obs.client.hooks_config.enabled, obs.client.hooks_config.fail_open) == (enabled, fail_open)
     finally:
         obs.shutdown()
+
+
+# --- one parent span per run -----------------------------------------------------------------
+
+@pytest.fixture
+def traced():
+    """An active observability whose SDK client and run spans go to one in-memory tracer."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    spans = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    tracer = provider.get_tracer("test")
+    from agento11y import HooksConfig
+    client = Client(ClientConfig(generation_exporter=CapturingExporter(), agent_name="my-first-agent",
+                                 agent_version="9.9.9", tracer=tracer, hooks=HooksConfig(enabled=True)))
+    seen = []  # the span that was active when the guard was asked
+
+    def fake_evaluate(request, **kw):
+        from opentelemetry import trace
+        seen.append(trace.get_current_span().get_span_context())
+        return _allow()
+
+    client.evaluate_hook = fake_evaluate
+    return ActiveObservability(client, "test", "9.9.9", tracer=tracer), spans, seen
+
+
+def test_guard_generation_and_tool_share_one_trace(traced):
+    obs, spans, seen = traced
+    run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("done")]), "task", echo_registry(),
+              model="m", system="s", obs=obs, conversation_id="conv-t")
+    finished = spans.get_finished_spans()
+    (root,) = [s for s in finished if s.name == "my-first-agent run"]
+    assert root.parent is None
+    assert root.attributes["gen_ai.conversation.id"] == "conv-t"
+    assert root.attributes["gen_ai.agent.name"] == "my-first-agent" and root.attributes["gen_ai.agent.version"] == "9.9.9"
+    assert "gen_ai.operation.name" not in root.attributes      # an unrecognized value would show as `unknown`
+
+    children = [s for s in finished if s is not root]
+    assert len(children) == 3                                   # 2 generations + 1 tool execution
+    assert {s.context.trace_id for s in children} == {root.context.trace_id}
+    assert all(s.parent.span_id == root.context.span_id for s in children)
+
+    (guard_ctx,) = seen                                         # the guard saw the run span, so the SDK
+    assert guard_ctx.trace_id == root.context.trace_id          # sends its trace and span id with the request
+    assert guard_ctx.span_id == root.context.span_id
+
+
+def test_denied_run_still_has_a_span_the_guard_check_is_linked_to(traced):
+    from agento11y.hooks import HookEvaluateResponse
+
+    from opentelemetry import trace
+
+    obs, spans, seen = traced
+
+    def deny(request, **kw):
+        seen.append(trace.get_current_span().get_span_context())
+        return HookEvaluateResponse(action="deny", reason="no")
+
+    obs.client.evaluate_hook = deny
+    run_agent(FakeClient([text("never")]), "task", echo_registry(), model="m", system="s", obs=obs)
+    (root,) = spans.get_finished_spans()                        # only the run span: no model call happened
+    assert root.name == "my-first-agent run" and seen[0].trace_id == root.context.trace_id
+
+
+def test_a_failed_run_marks_the_span_as_an_error(traced):
+    import anthropic
+    import httpx
+    from loop import AgentError
+    from opentelemetry.trace import StatusCode
+
+    obs, spans, _ = traced
+    err = anthropic.APIConnectionError(request=httpx.Request("POST", "http://x"))
+    with pytest.raises(AgentError):
+        run_agent(FakeClient([err]), "task", echo_registry(), model="m", system="s", obs=obs)
+    (root,) = [s for s in spans.get_finished_spans() if s.name == "my-first-agent run"]
+    assert root.status.status_code == StatusCode.ERROR
+
+
+def test_a_broken_tracer_does_not_break_the_run(active):
+    obs, _, _ = active
+
+    class Broken:
+        def start_as_current_span(self, *a, **k):
+            raise RuntimeError("tracer down")
+
+    obs.tracer = Broken()
+    assert run_agent(FakeClient([text("fine")]), "task", echo_registry(), model="m", system="s", obs=obs).answer == "fine"

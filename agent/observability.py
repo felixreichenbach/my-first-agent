@@ -55,6 +55,10 @@ class Verdict:
 class Run:
     """Disabled implementation: calls straight through, records nothing."""
 
+    @contextlib.contextmanager
+    def scope(self) -> Iterator[None]:
+        yield
+
     def preflight(self, system: str, messages: list[dict[str, Any]]) -> Verdict:
         return Verdict()
 
@@ -133,6 +137,28 @@ class ActiveRun(Run):
         except Exception as exc:
             log.warning("observability: recording workflow step failed: %s", exc)
         return step_id
+
+    @contextlib.contextmanager
+    def scope(self) -> Iterator[None]:
+        """One parent span around the whole run.
+
+        Without it the guard check, each model call and each tool execution start separate traces,
+        so nothing connects a guard decision to the generation it allowed. With it they share a
+        trace: the guard request carries this span's trace and span id (the SDK reads the active
+        span), and generations and tool executions become its children. No gen_ai.operation.name:
+        the UI would classify an unrecognized value as `unknown`.
+        """
+        stack = contextlib.ExitStack()
+        try:
+            stack.enter_context(self._obs.tracer.start_as_current_span(f"{AGENT_NAME} run", attributes={
+                "gen_ai.conversation.id": self._conversation_id,
+                "gen_ai.agent.name": AGENT_NAME,
+                "gen_ai.agent.version": self._obs.version,
+            }))
+        except Exception as exc:  # tracing must never stop a run
+            log.warning("observability: starting the run span failed: %s", exc)
+        with stack:  # ends the span; an exception from the run is recorded on it and re-raised
+            yield
 
     def preflight(self, system: str, messages: list[dict[str, Any]]) -> Verdict:
         """Ask Agent Observability's guard rules whether this input may go to the model.
@@ -266,9 +292,13 @@ class ActiveRun(Run):
 class ActiveObservability(Observability):
     enabled = True
 
-    def __init__(self, client: Any, entrypoint: str, version: str, providers: tuple[Any, ...] = ()) -> None:
+    def __init__(self, client: Any, entrypoint: str, version: str, providers: tuple[Any, ...] = (),
+                 tracer: Any = None) -> None:
+        from opentelemetry import trace
+
         self.client, self.entrypoint, self.version = client, entrypoint, version
         self._providers = providers
+        self.tracer = tracer or trace.get_tracer(AGENT_NAME)
 
     def start_run(self, conversation_id: str = "", model: str = "") -> Run:
         return ActiveRun(self, conversation_id or str(uuid.uuid4()), model)

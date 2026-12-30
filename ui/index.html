@@ -19,6 +19,8 @@
   .user { background:var(--user); margin-left:20%; }
   .assistant { background:var(--card); margin-right:10%; }
   .error { color:var(--err); }
+  #welcome { text-align:center; margin:24px auto; color:var(--muted); }
+  #welcome img { display:block; width:100%; max-width:380px; height:auto; margin:0 auto 12px; border-radius:14px; }
   .steps { margin:0 0 14px; font-size:13px; color:var(--muted); }
   details { background:var(--card); border-radius:8px; padding:6px 10px; margin:4px 0; }
   summary { cursor:pointer; }
@@ -33,7 +35,13 @@
 </head>
 <body>
 <header>my-first-agent <span>each step of the agent loop is shown as it happens</span></header>
-<div id="log"></div>
+<div id="log">
+  <div id="welcome">
+    <img src="images/grot_guard.jpg" width="1536" height="1152"
+         alt="Grot, the Grafana mascot, holding a shield that blocks a warning message">
+    <div>Ask something below to start.</div>
+  </div>
+</div>
 <form id="form">
   <input id="input" autocomplete="off" placeholder="Ask something, e.g. What is 17 * 23?" autofocus>
   <button id="send">Send</button>
@@ -86,6 +94,7 @@ function handle(ev, steps, state) {
 }
 
 async function ask(text) {
+  document.getElementById("welcome")?.remove();  // the picture is only for the empty chat
   history.push({ role: "user", content: text });
   el("div", "msg user", text);
   const steps = el("div", "steps");

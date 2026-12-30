@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-import anthropic
+import anthropic  # type: ignore[reportMissingImports]
 
 from observability import Observability, Run
 from tools import Tool, ToolError, truncate
@@ -76,7 +76,7 @@ def _run_loop(
     tool_defs = [t.definition() for t in registry.values()]
     in_tok = out_tok = 0
 
-    # Guards run once, on what the user sent, before any model call. A deny never reaches the model.
+    # Preflight guards check what the user sent, once, before any model call. A deny never reaches the model.
     verdict = run.preflight(system, messages)
     if verdict.denied:
         return RunResult(blocked_message(verdict), True, 0, 0, 0)
@@ -114,7 +114,12 @@ def _run_loop(
                 answer += "\n[warning: answer was cut off by the token limit]"
             return RunResult(answer, True, iteration, in_tok, out_tok)
 
-        # 3. Run every requested tool and send all results back in ONE user message.
+        # 3. Guards see the tool calls before anything runs. A deny means none of them run.
+        verdict = run.postflight(system, messages, response)
+        if verdict.denied:
+            return RunResult(blocked_message(verdict), True, iteration, in_tok, out_tok)
+
+        # 4. Run every requested tool and send all results back in ONE user message.
         results = [_run_tool(call, registry, on_event, run) for call in tool_calls]
         messages.append({"role": "user", "content": results})
 

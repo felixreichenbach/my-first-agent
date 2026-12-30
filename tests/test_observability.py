@@ -221,20 +221,22 @@ def test_unknown_skill_name_still_reports_and_does_not_break_the_run(active, mon
 
 # --- guards (Agent Observability hooks) --------------------------------------------------------
 
-def _guarded(monkeypatch, response=None, error=None, fail_open=True):
-    """An active run whose guard service is faked: returns `response`, or raises `error`."""
+def _guarded(monkeypatch, response=None, error=None, fail_open=True, phases=("preflight", "postflight")):
+    """An active run whose guard service is faked: returns `response`, or raises `error`.
+
+    `response` may be a callable taking the request, to answer each phase differently."""
     from agento11y import HooksConfig
 
     exporter = CapturingExporter()
     client = Client(ClientConfig(generation_exporter=exporter, agent_name="my-first-agent", agent_version="9.9.9",
-                                 hooks=HooksConfig(enabled=True, fail_open=fail_open)))
+                                 hooks=HooksConfig(enabled=True, phases=list(phases), fail_open=fail_open)))
     calls = []
 
     def fake_evaluate(request, **kw):
         calls.append(request)
         if error is not None:
             raise error
-        return response
+        return response(request) if callable(response) else response
 
     monkeypatch.setattr(client, "evaluate_hook", fake_evaluate)
     obs = ActiveObservability(client, "test", "9.9.9")
@@ -268,12 +270,13 @@ def test_denied_request_never_reaches_the_model(monkeypatch):
     assert request.input.conversation_preview == "I am Jane, jane@example.ch"
 
 
-def test_allowed_request_runs_normally_and_guard_is_called_once(monkeypatch):
+def test_allowed_request_runs_normally_and_preflight_is_called_once(monkeypatch):
     obs, calls = _guarded(monkeypatch, _allow())
     fake = FakeClient([tool_use("echo", {"text": "hi"}), text("done")])
     result = run_agent(fake, "task", echo_registry(), model="m", system="s", obs=obs)
     assert result.answer == "done" and result.iterations == 2
-    assert len(calls) == 1                           # once per run, not once per model call
+    # Preflight once per run, not once per model call; postflight only for the answer that asked for tools.
+    assert [c.phase for c in calls] == ["preflight", "postflight"]
 
 
 def test_history_is_sent_to_the_guard(monkeypatch):
@@ -281,6 +284,7 @@ def test_history_is_sent_to_the_guard(monkeypatch):
     history = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "reply"}]
     run_agent(FakeClient([text("ok")]), "now", echo_registry(), model="m", system="s", obs=obs, history=history)
     assert [m.parts[0].text for m in calls[0].input.messages] == ["earlier", "reply", "now"]
+    assert [c.phase for c in calls] == ["preflight"]   # a plain answer has no tool calls to check
     assert [m.role.value for m in calls[0].input.messages] == ["user", "assistant", "user"]
 
 
@@ -333,6 +337,7 @@ def test_guard_settings_come_from_the_environment(monkeypatch, env, enabled, fai
     try:
         assert obs.enabled
         assert (obs.client.hooks_config.enabled, obs.client.hooks_config.fail_open) == (enabled, fail_open)
+        assert obs.client.hooks_config.phases == ["preflight", "postflight"]   # the SDK default would skip tool-call rules
     finally:
         obs.shutdown()
 
@@ -447,11 +452,14 @@ def test_allowed_run_has_a_guard_step_that_is_the_parent_of_the_first_decide(mon
     obs, _ = _guarded(monkeypatch, _allow())
     run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("done")]), "task", echo_registry(),
               model="m", system="s", obs=obs)
-    guard, decide1, tool, decide2 = _steps(obs)
-    assert [s.step_name for s in (guard, decide1, tool, decide2)] == ["guard", "decide", "tool:echo", "decide"]
+    guard, decide1, post, tool, decide2 = _steps(obs)
+    assert [s.step_name for s in (guard, decide1, post, tool, decide2)] == ["guard", "decide", "guard", "tool:echo", "decide"]
     assert guard.parent_step_ids == [] and decide1.parent_step_ids == [guard.id]
+    assert post.parent_step_ids == [decide1.id] and tool.parent_step_ids == [post.id]   # the tool hangs off its guard
+    assert decide2.parent_step_ids == [tool.id]
     assert guard.input_state == {"phase": "preflight"}
     assert guard.output_state["outcome"] == "allow" and guard.error == ""
+    assert post.input_state == {"phase": "postflight", "tool_calls": ["echo"]} and post.output_state["outcome"] == "allow"
 
 
 def test_a_rewritten_input_is_reported_as_redacted_without_the_text(monkeypatch):
@@ -500,3 +508,92 @@ def test_no_guard_step_when_guards_are_off(active):
     run_agent(FakeClient([text("ok")]), "task", echo_registry(), model="m", system="s", obs=obs)
     client.flush()
     assert [s.step_name for s in exporter.steps] == ["decide"]
+
+
+# --- postflight guards: the tool calls the model proposes ----------------------------------------
+
+def _deny_tools(request):
+    from agento11y.hooks import HookEvaluateResponse
+
+    if request.phase == "postflight":
+        return HookEvaluateResponse(action="deny", rule_id="block_all_tool_calls", reason="tool calls are not allowed")
+    return _allow()
+
+
+def test_postflight_deny_stops_the_tools_from_running(monkeypatch):
+    obs, calls = _guarded(monkeypatch, _deny_tools)
+    ran = []
+    registry = echo_registry(lambda text: ran.append(text) or text)
+    fake = FakeClient([tool_use("echo", {"text": "hi"}), text("must not be reached")])
+    result = run_agent(fake, "task", registry, model="m", system="s", obs=obs)
+    assert ran == []                                           # the tool never executed
+    assert len(fake.requests) == 1                             # and the model was not asked again
+    assert result.finished and result.iterations == 1
+    assert "blocked by a guard rule" in result.answer and "tool calls are not allowed" in result.answer
+    assert [c.phase for c in calls] == ["preflight", "postflight"]
+
+
+def test_postflight_request_carries_the_proposed_tool_calls(monkeypatch):
+    import json
+
+    obs, calls = _guarded(monkeypatch, _allow())
+    run_agent(FakeClient([tool_use("echo", {"text": "hi"}, "tu_9"), text("done")]), "do it", echo_registry(),
+              model="m", system="sys", obs=obs, conversation_id="conv-p")
+    post = calls[1]
+    assert post.phase == "postflight" and post.context.conversation_id == "conv-p"
+    assert post.input.system_prompt == "sys" and post.input.messages[-1].parts[0].text == "do it"
+    (out,) = post.input.output
+    assert out.role.value == "assistant"
+    (part,) = out.parts
+    assert part.kind.value == "tool_call" and part.tool_call.name == "echo" and part.tool_call.id == "tu_9"
+    assert json.loads(part.tool_call.input_json) == {"text": "hi"}
+
+
+def test_postflight_is_checked_on_every_round_of_tool_calls(monkeypatch):
+    obs, calls = _guarded(monkeypatch, _allow())
+    run_agent(FakeClient([tool_use("echo", {"text": "a"}, "1"), tool_use("echo", {"text": "b"}, "2"), text("ok")]),
+              "task", echo_registry(), model="m", system="s", obs=obs)
+    assert [c.phase for c in calls] == ["preflight", "postflight", "postflight"]
+
+
+def test_postflight_is_skipped_when_the_phase_is_not_configured(monkeypatch):
+    obs, calls = _guarded(monkeypatch, _allow(), phases=("preflight",))
+    run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("done")]), "task", echo_registry(),
+              model="m", system="s", obs=obs)
+    assert [c.phase for c in calls] == ["preflight"]
+    assert [s.step_name for s in _steps(obs)] == ["guard", "decide", "tool:echo", "decide"]   # no phantom guard step
+
+
+def test_unreachable_postflight_guard_fails_open_and_is_visible(monkeypatch):
+    def flaky(request):
+        if request.phase == "postflight":
+            raise RuntimeError("secret-host.internal refused")
+        return _allow()
+
+    obs, _ = _guarded(monkeypatch, flaky)
+    result = run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("done")]), "task", echo_registry(),
+                       model="m", system="s", obs=obs)
+    post = [s for s in _steps(obs) if s.step_name == "guard"][1]
+    assert result.answer == "done"
+    assert post.output_state["outcome"] == "error" and post.output_state["fail_open"] is True
+    assert "secret-host" not in str(post.output_state) + post.error
+
+
+def test_unreachable_postflight_guard_blocks_the_tools_when_fail_closed(monkeypatch):
+    def flaky(request):
+        if request.phase == "postflight":
+            raise RuntimeError("down")
+        return _allow()
+
+    obs, _ = _guarded(monkeypatch, flaky, fail_open=False)
+    ran = []
+    result = run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("never")]), "task",
+                       echo_registry(lambda text: ran.append(text) or text), model="m", system="s", obs=obs)
+    assert ran == [] and "blocked by a guard rule" in result.answer
+
+
+def test_a_postflight_denial_adds_no_guard_step_of_ours(monkeypatch):
+    obs, _ = _guarded(monkeypatch, _deny_tools)
+    run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("never")]), "task", echo_registry(),
+              model="m", system="s", obs=obs)
+    assert [s.step_name for s in _steps(obs)] == ["guard", "decide"]   # preflight allow + the decide; Grafana adds its own deny step

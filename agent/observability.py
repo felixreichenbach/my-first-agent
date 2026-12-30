@@ -10,14 +10,17 @@ Two independent channels, both configured only through environment variables:
 
 A run is a graph of workflow steps, which Grafana draws in the conversation's Workflow tab:
 
-    decide(1) -> tool:calculator -> decide(2)
+    guard -> decide(1) -> guard -> tool:calculator -> decide(2)
 
-Each `decide` step is linked to the generation (model call) it wraps; each tool step has the
-`decide` step that requested it as its parent, and the next `decide` has the tool steps as parents.
+The first `guard` step is the preflight check on the user's input, the second the postflight check
+on the tool calls the model asked for. Each `decide` step is linked to the generation (model call)
+it wraps; each tool step has the postflight guard (or, with guards off, the `decide` step that
+requested it) as its parent, and the next `decide` has the tool steps as parents.
 """
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import sys
@@ -60,6 +63,9 @@ class Run:
         yield
 
     def preflight(self, system: str, messages: list[dict[str, Any]]) -> Verdict:
+        return Verdict()
+
+    def postflight(self, system: str, messages: list[dict[str, Any]], response: Any) -> Verdict:
         return Verdict()
 
     def create_message(self, client: Any, request: dict[str, Any], iteration: int) -> Any:
@@ -122,6 +128,7 @@ class ActiveRun(Run):
     def __init__(self, obs: "ActiveObservability", conversation_id: str, model: str) -> None:
         self._obs, self._conversation_id, self._model = obs, conversation_id, model
         self._decide_step_id = ""            # the decide step whose tools are running now
+        self._gate_step_id = ""              # the postflight guard step for those tools, if one ran
         self._tool_step_ids: list[str] = []  # tool steps since that decide: parents of the next one
 
     def _enqueue_step(self, **fields: Any) -> str:
@@ -138,25 +145,58 @@ class ActiveRun(Run):
             log.warning("observability: recording workflow step failed: %s", exc)
         return step_id
 
-    def _record_guard_step(self, started: datetime, outcome: str, rules: list[str], *,
-                           fail_open: bool | None = None) -> None:
-        """A `guard` step ahead of the first `decide`, so the graph shows where the check sat.
+    def _record_guard_step(self, started: datetime, outcome: str, rules: list[str], *, phase: str = "preflight",
+                           tool_calls: list[str] | None = None, fail_open: bool | None = None) -> None:
+        """A `guard` step in the run graph, so it shows where each check sat.
 
-        Only metadata (outcome, rule ids, timing): never the text that was checked or rewritten.
-        Server-side denials are not recorded here; Agent Observability writes its own
-        "Guard: <rule>" step for those.
+        Preflight sits ahead of the first `decide`; postflight sits between a `decide` and the tools it
+        requested. Only metadata (outcome, rule ids, timing, tool names): never the text that was
+        checked or rewritten. Server-side denials are not recorded here; Agent Observability writes
+        its own "Guard: <rule>" step for those.
         """
         completed = _now()
         output: dict[str, Any] = {"outcome": outcome, "rules": rules,
                                   "latency_ms": int((completed - started).total_seconds() * 1000)}
         if fail_open is not None:
             output["fail_open"] = fail_open
+        input_state: dict[str, Any] = {"phase": phase}
+        if tool_calls is not None:
+            input_state["tool_calls"] = tool_calls
+        postflight = phase == "postflight"
         step_id = self._enqueue_step(
             step_name="guard", started_at=started, completed_at=completed,
             error="guard check failed" if outcome == "error" else "",
-            input_state={"phase": "preflight"}, output_state=output,
+            input_state=input_state, output_state=output,
+            parent_step_ids=[self._decide_step_id] if postflight and self._decide_step_id else [],
         )
-        self._tool_step_ids = [step_id]  # parent of the first decide step
+        if postflight:
+            self._gate_step_id = step_id     # parent of the tool steps that follow
+        else:
+            self._tool_step_ids = [step_id]  # parent of the first decide step
+
+    def _guard_enabled(self, phase: str) -> bool:
+        config = self._obs.client.hooks_config
+        return bool(config.enabled and phase in (config.phases or ["preflight"]))
+
+    def _guard_context(self) -> Any:
+        from agento11y import HookContext, HookModel
+
+        return HookContext(
+            agent_name=AGENT_NAME, agent_version=self._obs.version,
+            model=HookModel(provider="anthropic", name=self._model),
+            conversation_id=self._conversation_id, tags={"entrypoint": self._obs.entrypoint},
+        )
+
+    def _guard_failed(self, started: datetime, phase: str, exc: Exception,
+                      tool_calls: list[str] | None = None) -> Verdict:
+        """The evaluator could not be reached: follow the fail_open setting."""
+        fail_open = self._obs.client.hooks_config.fail_open
+        self._record_guard_step(started, "error", [], phase=phase, tool_calls=tool_calls, fail_open=fail_open)
+        if fail_open:
+            log.warning("observability: %s guard check failed, allowing: %s", phase, exc)
+            return Verdict()
+        log.warning("observability: %s guard check failed, blocking: %s", phase, exc)
+        return Verdict(denied=True, reason="the guard service could not be reached")
 
     @contextlib.contextmanager
     def scope(self) -> Iterator[None]:
@@ -187,35 +227,24 @@ class ActiveRun(Run):
         evaluate_hook before the model call. Only plain-text turns are sent (that is all a user
         types); a guard that rewrites the input comes back as `Verdict.messages`.
         """
-        from agento11y import (HookContext, HookEvaluateRequest, HookInput, HookModel, HookPhase,
-                               Message, MessageRole, hook_denied_from_response, text_part)
+        from agento11y import (HookEvaluateRequest, HookInput, HookPhase, Message, MessageRole,
+                               hook_denied_from_response, text_part)
 
         client = self._obs.client
         started = _now()
         try:
-            if not client.hooks_config.enabled:
+            if not self._guard_enabled("preflight"):
                 return Verdict()
             roles = {"user": MessageRole.USER, "assistant": MessageRole.ASSISTANT}
             sdk_messages = [Message(role=roles[m["role"]], parts=[text_part(str(m["content"]))])
                             for m in messages if m["role"] in roles and isinstance(m["content"], str)]
             last = messages[-1]["content"] if messages and isinstance(messages[-1]["content"], str) else ""
             response = client.evaluate_hook(HookEvaluateRequest(
-                phase=HookPhase.PREFLIGHT.value,
-                context=HookContext(
-                    agent_name=AGENT_NAME, agent_version=self._obs.version,
-                    model=HookModel(provider="anthropic", name=self._model),
-                    conversation_id=self._conversation_id, tags={"entrypoint": self._obs.entrypoint},
-                ),
+                phase=HookPhase.PREFLIGHT.value, context=self._guard_context(),
                 input=HookInput(messages=sdk_messages, system_prompt=system, conversation_preview=last[:200]),
             ))
         except Exception as exc:  # the evaluator being down follows the fail_open setting
-            fail_open = client.hooks_config.fail_open
-            self._record_guard_step(started, "error", [], fail_open=fail_open)
-            if fail_open:
-                log.warning("observability: guard check failed, allowing: %s", exc)
-                return Verdict()
-            log.warning("observability: guard check failed, blocking: %s", exc)
-            return Verdict(denied=True, reason="the guard service could not be reached")
+            return self._guard_failed(started, "preflight", exc)
 
         denied = hook_denied_from_response(response)
         if denied is not None:
@@ -232,6 +261,49 @@ class ActiveRun(Run):
         # A guard may hand back the input unchanged; only a real difference counts as a redaction.
         self._record_guard_step(started, "redacted" if rewritten and rewritten != sent else "allow", rules)
         return Verdict(messages=rewritten or None, system=changed.system_prompt or None)
+
+    def postflight(self, system: str, messages: list[dict[str, Any]], response: Any) -> Verdict:
+        """Ask the guard rules whether the tool calls the model just proposed may run.
+
+        Preflight only sees what the user sent. A rule on tool calls (block a tool, require approval)
+        is a postflight rule, evaluated only when we send the model's answer here, so the loop calls
+        this after any response that asks for tools. On deny the tools must not run. A guard's
+        rewrite of the output is not applied: only allow or deny is acted on.
+        """
+        from agento11y import (HookEvaluateRequest, HookInput, HookPhase, Message, MessageRole, ToolCall,
+                               hook_denied_from_response, text_part, tool_call_part)
+
+        client = self._obs.client
+        started = _now()
+        names = [b.name for b in response.content if getattr(b, "type", "") == "tool_use"]
+        try:
+            if not self._guard_enabled("postflight"):
+                return Verdict()
+            roles = {"user": MessageRole.USER, "assistant": MessageRole.ASSISTANT}
+            sdk_messages = [Message(role=roles[m["role"]], parts=[text_part(str(m["content"]))])
+                            for m in messages if m["role"] in roles and isinstance(m["content"], str)]
+            parts = []
+            for block in response.content:
+                if block.type == "text" and block.text.strip():
+                    parts.append(text_part(block.text))
+                elif block.type == "tool_use":
+                    parts.append(tool_call_part(ToolCall(name=block.name, id=block.id,
+                                                         input_json=json.dumps(block.input).encode())))
+            last = next((m["content"] for m in reversed(messages)
+                         if m["role"] == "user" and isinstance(m["content"], str)), "")
+            result = client.evaluate_hook(HookEvaluateRequest(
+                phase=HookPhase.POSTFLIGHT.value, context=self._guard_context(),
+                input=HookInput(messages=sdk_messages, system_prompt=system, conversation_preview=last[:200],
+                                output=[Message(role=MessageRole.ASSISTANT, parts=parts)]),
+            ))
+        except Exception as exc:
+            return self._guard_failed(started, "postflight", exc, names)
+
+        if hook_denied_from_response(result) is not None:
+            return Verdict(denied=True, reason=result.reason, rule_id=result.rule_id)
+        rules = sorted({e.rule_id for e in result.evaluations if e.rule_id})
+        self._record_guard_step(started, "allow", rules, phase="postflight", tool_calls=names)
+        return Verdict()
 
     def create_message(self, client: Any, request: dict[str, Any], iteration: int) -> Any:
         from agento11y_anthropic import AnthropicOptions
@@ -280,6 +352,7 @@ class ActiveRun(Run):
             linked_generation_ids=generation_ids, parent_step_ids=list(self._tool_step_ids),
         )
         self._tool_step_ids = []
+        self._gate_step_id = ""
 
     @contextlib.contextmanager
     def tool_execution(self, name: str, call_id: str, skill_name: str = "") -> Iterator[Any]:
@@ -309,12 +382,13 @@ class ActiveRun(Run):
                 except Exception as exc:
                     log.warning("observability: ending tool execution failed: %s", exc)
             is_error = getattr(tool, "is_error", False)
+            parent = self._gate_step_id or self._decide_step_id  # the postflight guard if one ran
             self._tool_step_ids.append(self._enqueue_step(
                 step_name=f"tool:{name}", started_at=started, completed_at=_now(),
                 error="tool returned an error" if is_error else "",
                 input_state={"tool": name},
                 output_state={"is_error": is_error, "output_chars": getattr(tool, "output_chars", 0)},
-                parent_step_ids=[self._decide_step_id] if self._decide_step_id else [],
+                parent_step_ids=[parent] if parent else [],
             ))
 
 
@@ -401,7 +475,10 @@ def setup_observability(entrypoint: str) -> Observability:
         # Guards are on by default when observability is: the SDK ships with them off, which is why a
         # configured guard rule never fired. Fail-open (default) lets a request through if the guard
         # service is unreachable; set AGENTO11Y_GUARDS_FAIL_OPEN=false to block instead.
+        # Both phases: the SDK only evaluates the phases listed here and defaults to preflight alone,
+        # which silently allows every tool call (a rule on tool calls is a postflight rule).
         hooks = HooksConfig(enabled=_env_flag("AGENTO11Y_GUARDS_ENABLED", True),
+                            phases=["preflight", "postflight"],
                             fail_open=_env_flag("AGENTO11Y_GUARDS_FAIL_OPEN", True))
         client = Client(ClientConfig(agent_name=AGENT_NAME, agent_version=version, hooks=hooks,
                                      tags={"entrypoint": entrypoint}))

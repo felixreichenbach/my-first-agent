@@ -124,6 +124,7 @@ Set in `.env` (see [.env.example](.env.example)):
 | `ANTHROPIC_API_KEY` | Required | |
 | `MODEL` | Model ID | `claude-haiku-4-5-20251001` |
 | `MAX_ITERATIONS` | Loop cap | `10` |
+| `SYSTEM_PROMPT_FILE` | Path to a file holding the system prompt (skills are still appended) | [agent/prompt.md](agent/prompt.md) |
 | `UI_PORT` | Host port for the UI | `8080` |
 | `AGENTO11Y_*`, `OTEL_EXPORTER_OTLP_*` | Grafana connection values. Only used once you instrument the app (see [Observability](#observability)); the shipped app ignores them | unset |
 

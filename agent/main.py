@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
+from pathlib import Path
 
 import anthropic
 
@@ -12,11 +13,25 @@ from observability import setup_observability
 from skills import with_skills
 from tools import build_registry
 
-SYSTEM_PROMPT = (
-    "You are a concise assistant with tools. Use a tool whenever it gives a more "
-    "reliable answer than guessing (arithmetic, web pages, saved notes). "
-    "When you have what you need, reply with the final answer and no further tool calls."
-)
+PROMPT_FILE = Path(__file__).with_name("prompt.md")
+
+
+def load_system_prompt() -> str:
+    """The base system prompt: the file named by SYSTEM_PROMPT_FILE, else prompt.md.
+
+    Skills are appended afterwards.
+    """
+    path = Path(os.getenv("SYSTEM_PROMPT_FILE", "").strip() or PROMPT_FILE)
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"cannot read the system prompt file {path}: {exc}") from exc
+    if not text:
+        raise RuntimeError(f"the system prompt file {path} is empty")
+    return text
+
+
+SYSTEM_PROMPT = load_system_prompt()
 
 
 def print_event(event: dict) -> None:

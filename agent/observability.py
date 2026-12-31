@@ -20,6 +20,7 @@ requested it) as its parent, and the next `decide` has the tool steps as parents
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -441,8 +442,23 @@ def normalize_otlp_headers(value: str) -> str:
     return ",".join(pairs)
 
 
-def setup_observability(entrypoint: str) -> Observability:
-    """Return an active instance if AGENTO11Y_ENDPOINT is set, else a disabled one."""
+def agent_version(system_prompt: str = "") -> str:
+    """AGENT_VERSION (default 0.1.0) plus a short hash of the system prompt: `0.1.0+a3f9c2d1`.
+
+    Grafana tells versions apart only by this string, so a prompt edit that left it unchanged would
+    be invisible in the per-version charts. Same prompt, same version; any edit, a new one.
+    """
+    base = os.getenv("AGENT_VERSION", "").strip() or "0.1.0"
+    if not system_prompt:
+        return base
+    return f"{base}+{hashlib.sha256(system_prompt.encode('utf-8')).hexdigest()[:8]}"
+
+
+def setup_observability(entrypoint: str, system_prompt: str = "") -> Observability:
+    """Return an active instance if AGENTO11Y_ENDPOINT is set, else a disabled one.
+
+    `system_prompt` is the full text the model receives (skills included); it sets the agent version.
+    """
     if not os.getenv("AGENTO11Y_ENDPOINT"):
         print("observability: disabled (set AGENTO11Y_ENDPOINT to enable)", file=sys.stderr)
         return Observability()
@@ -471,7 +487,7 @@ def setup_observability(entrypoint: str) -> Observability:
                                        metric_readers=[PeriodicExportingMetricReader(OTLPMetricExporter())])
         metrics.set_meter_provider(meter_provider)
 
-        version = os.getenv("AGENT_VERSION", "0.1.0")
+        version = agent_version(system_prompt)
         # Guards are on by default when observability is: the SDK ships with them off, which is why a
         # configured guard rule never fired. Fail-open (default) lets a request through if the guard
         # service is unreachable; set AGENTO11Y_GUARDS_FAIL_OPEN=false to block instead.

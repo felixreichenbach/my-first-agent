@@ -68,8 +68,8 @@ def main() -> int:
         print("error: MAX_ITERATIONS must be an integer", file=sys.stderr)
         return 1
 
-    obs = setup_observability("cli")
     registry, system = with_skills(build_registry(os.getenv("TOOLS_URL", "http://tools:8000")), SYSTEM_PROMPT)
+    obs = setup_observability("cli", system)
     try:
         result = run_agent(
             anthropic.Anthropic(max_retries=3),  # bounded retries with backoff

@@ -31,7 +31,7 @@ obs: Observability = Observability()  # replaced with the real one at startup
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global obs
-    obs = setup_observability("web")
+    obs = setup_observability("web", with_skills({}, SYSTEM_PROMPT)[1])  # the prompt the model sees
     yield
     obs.shutdown()
 

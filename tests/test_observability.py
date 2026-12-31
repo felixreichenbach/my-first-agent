@@ -597,3 +597,31 @@ def test_a_postflight_denial_adds_no_guard_step_of_ours(monkeypatch):
     run_agent(FakeClient([tool_use("echo", {"text": "hi"}), text("never")]), "task", echo_registry(),
               model="m", system="s", obs=obs)
     assert [s.step_name for s in _steps(obs)] == ["guard", "decide"]   # preflight allow + the decide; Grafana adds its own deny step
+
+
+# --- agent version follows the system prompt ---------------------------------------------------
+
+def test_version_is_the_base_plus_a_hash_of_the_prompt(monkeypatch):
+    monkeypatch.delenv("AGENT_VERSION", raising=False)
+    first = observability.agent_version("You are helpful.")
+    assert first.startswith("0.1.0+") and len(first) == len("0.1.0+") + 8
+    assert observability.agent_version("You are helpful.") == first          # stable
+    assert observability.agent_version("You are helpful!") != first          # any edit is a new version
+    monkeypatch.setenv("AGENT_VERSION", "2.0.0")
+    assert observability.agent_version("You are helpful.").startswith("2.0.0+")
+
+
+def test_version_is_unchanged_without_a_prompt(monkeypatch):
+    monkeypatch.delenv("AGENT_VERSION", raising=False)
+    assert observability.agent_version() == "0.1.0"
+
+
+def test_setup_reports_the_prompt_version(monkeypatch):
+    monkeypatch.setenv("AGENTO11Y_ENDPOINT", "https://example.invalid")
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    monkeypatch.delenv("AGENT_VERSION", raising=False)
+    obs = setup_observability("test", "prompt text")
+    try:
+        assert obs.version == observability.agent_version("prompt text")
+    finally:
+        obs.shutdown()

@@ -96,11 +96,15 @@ class _RecorderCapturingClient:
     generation id. We need the id to link a workflow step to the generation it contains.
     """
 
-    def __init__(self, inner: Any) -> None:
+    def __init__(self, inner: Any, parent_generation_ids: list[str] | None = None) -> None:
         self._inner = inner
+        self._parents = list(parent_generation_ids or [])
         self.recorder: Any = None
 
     def start_generation(self, start: Any) -> Any:
+        # The wrapper does not expose parent links, so set them on the start record here.
+        if self._parents and not start.parent_generation_ids:
+            start.parent_generation_ids = list(self._parents)
         self.recorder = self._inner.start_generation(start)
         return self.recorder
 
@@ -130,6 +134,7 @@ class ActiveRun(Run):
         self._obs, self._conversation_id, self._model = obs, conversation_id, model
         self._decide_step_id = ""            # the decide step whose tools are running now
         self._gate_step_id = ""              # the postflight guard step for those tools, if one ran
+        self._last_generation_id = ""        # the previous model call of this run: parent of the next one
         self._tool_step_ids: list[str] = []  # tool steps since that decide: parents of the next one
 
     def _enqueue_step(self, **fields: Any) -> str:
@@ -316,7 +321,7 @@ class ActiveRun(Run):
             captured["response"] = client.messages.create(**req)
             return captured["response"]
 
-        proxy = _RecorderCapturingClient(self._obs.client)
+        proxy = _RecorderCapturingClient(self._obs.client, [self._last_generation_id] if self._last_generation_id else [])
         options = AnthropicOptions(
             conversation_id=self._conversation_id, agent_name=AGENT_NAME, agent_version=self._obs.version,
             tags={"entrypoint": self._obs.entrypoint},
@@ -341,6 +346,7 @@ class ActiveRun(Run):
             generation = proxy.recorder.last_generation if proxy.recorder is not None else None
             if generation is not None and generation.id:
                 generation_ids = [generation.id]
+                self._last_generation_id = generation.id
         except Exception as exc:
             log.warning("observability: could not read generation id: %s", exc)
 

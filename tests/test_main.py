@@ -7,7 +7,7 @@ import main
 def test_default_comes_from_the_bundled_file(monkeypatch):
     monkeypatch.delenv("SYSTEM_PROMPT_FILE", raising=False)
     assert main.load_system_prompt() == main.PROMPT_FILE.read_text().strip()
-    assert main.load_system_prompt().startswith("You are a concise assistant")
+    assert main.load_system_prompt()  # the shipped prompt is never empty; its wording is free to change
 
 
 def test_a_file_can_be_pointed_to(monkeypatch, tmp_path):

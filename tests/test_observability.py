@@ -91,6 +91,26 @@ def test_workflow_steps_form_a_linked_graph(active):
     assert tool.output_state == {"is_error": False, "output_chars": len("HI")}
 
 
+def test_each_model_call_points_at_the_previous_one_in_the_same_run(active):
+    obs, client, exporter = active
+    fake = FakeClient([tool_use("echo", {"text": "hi"}), tool_use("echo", {"text": "yo"}), text("done")])
+    run_agent(fake, "task", echo_registry(), model="m", system="s", obs=obs, conversation_id="conv-p")
+    client.flush()
+    first, second, third = exporter.generations
+    assert first.parent_generation_ids == []
+    assert second.parent_generation_ids == [first.id]
+    assert third.parent_generation_ids == [second.id]
+
+
+def test_a_new_run_does_not_link_to_the_previous_run(active):
+    obs, client, exporter = active
+    for conversation in ("conv-a", "conv-b"):
+        run_agent(FakeClient([text("hi")]), "task", echo_registry(), model="m", system="s",
+                  obs=obs, conversation_id=conversation)
+    client.flush()
+    assert [g.parent_generation_ids for g in exporter.generations] == [[], []]
+
+
 def test_parallel_tools_fan_in_to_the_next_decision(active):
     from anthropic.types import ToolUseBlock
     from test_loop import msg
